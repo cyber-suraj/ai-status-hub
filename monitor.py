@@ -194,6 +194,17 @@ def _coerce_list(value: Any) -> List[Dict[str, Any]]:
     return [x for x in value if isinstance(x, dict)]
 
 
+def _require_incident_collection(value: Any, provider: str) -> List[Dict[str, Any]]:
+    # An explicit empty array is a valid healthy feed. Unsupported shapes
+    # and nonempty arrays with no records must reach the unknown-source path.
+    if not isinstance(value, list):
+        raise ValueError(f"{provider} incident collection must be an array")
+    records = _coerce_list(value)
+    if value and not records:
+        raise ValueError(f"{provider} incident collection contains no usable records")
+    return records
+
+
 def _incident_is_active(incident: Dict[str, Any]) -> bool:
     ended = incident.get("resolved_at") or incident.get("end") or incident.get("resolved") or incident.get("closed_at")
     if ended:
@@ -301,11 +312,11 @@ def parse_statuspage_service(raw: bytes, config: ServiceConfig, sample_time: dat
 def parse_gemini_service(raw: bytes, config: ServiceConfig, sample_time: datetime) -> CheckResult:
     data = read_json(raw)
     if isinstance(data, dict):
-        incidents = _coerce_list(data.get("incidents"))
+        incidents = _require_incident_collection(data.get("incidents"), "Gemini")
         service_updated_at = data.get("updated_at")
         source = data.get("summary", {})
     else:
-        incidents = _coerce_list(data)
+        incidents = _require_incident_collection(data, "Gemini")
         service_updated_at = None
         source = {}
 
@@ -590,7 +601,7 @@ def _aws_status_to_text(status: Any) -> str:
 
 def parse_aws_service(raw: bytes, config: ServiceConfig, sample_time: datetime) -> CheckResult:
     data = read_json(raw)
-    events = _coerce_list(data)
+    events = _require_incident_collection(data, "AWS")
     active_events = []
     stale_cutoff_days = 30
 

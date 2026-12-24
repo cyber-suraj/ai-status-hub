@@ -186,6 +186,83 @@ class MonitorParserTests(unittest.TestCase):
             page = (root / "public/index.html").read_text(encoding="utf-8")
             self.assertIn('href="https://example.com/incidents/gemini-1"', page)
 
+    def test_unusable_incident_collections_become_unknown(self) -> None:
+        from unittest import mock
+        import monitor
+
+        shared_invalid = [None, {}, {"error": "source unavailable"}, "error", 42, True,
+                          [None, "error", 42]]
+        cases = [
+            ("Gemini", "gemini", parse_gemini_service,
+             shared_invalid + [{"incidents": None}, {"incidents": {}},
+                               {"incidents": ["error"]}]),
+            ("AWS", "aws", parse_aws_service, shared_invalid + [{"incidents": []}]),
+        ]
+        for name, kind, parser, payloads in cases:
+            config = service(name, kind)
+            for payload in payloads:
+                with self.subTest(service=name, payload=payload), tempfile.TemporaryDirectory() as tmp:
+                    raw = json.dumps(payload).encode()
+                    with self.assertRaisesRegex(ValueError, "incident collection"):
+                        parser(raw, config, SAMPLE_TIME)
+
+                    root = Path(tmp)
+                    store = Store(root / "monitor.db")
+                    try:
+                        with (
+                            mock.patch("monitor.load_services", return_value=[config]),
+                            mock.patch("monitor.fetch_with_retry", return_value=raw),
+                            mock.patch("monitor.utcnow", return_value=SAMPLE_TIME),
+                            mock.patch("monitor.DEFAULT_REPORT_DIR", root / "reports"),
+                        ):
+                            snapshot = monitor.run_once(store, root / "config", root / "output", root / "public")
+                        row = snapshot["services"][0]
+                        self.assertEqual(row["level"], "unknown")
+                        self.assertEqual(row["overall_status"], "error")
+                        self.assertEqual(row["raw_score"], 50)
+                        self.assertEqual(row["confidence"], 0.3)
+                        self.assertEqual(row["active_incidents"], [])
+                        self.assertIn("incident collection", row["error"])
+                        self.assertEqual(snapshot["alerts"], [])
+                        self.assertFalse(store.get_state(name)["alert_active"])
+                    finally:
+                        store.close()
+
+    def test_valid_empty_incident_collections_remain_healthy(self) -> None:
+        updated = "2026-06-19T01:00:00Z"
+        cases = [
+            (parse_gemini_service, service("Gemini", "gemini"), [], 0.95),
+            (parse_gemini_service, service("Gemini", "gemini"),
+             {"incidents": [], "summary": {"updated_at": updated}}, 0.95),
+            (parse_aws_service, service("AWS", "aws"), [], 0.97),
+        ]
+        for parser, config, payload, confidence in cases:
+            with self.subTest(service=config.name, payload=payload):
+                result = parser(json.dumps(payload).encode(), config, SAMPLE_TIME)
+                self.assertEqual(result.level, "ok")
+                self.assertEqual(result.overall_status, "operational")
+                self.assertEqual(result.raw_score, 100)
+                self.assertEqual(result.confidence, confidence)
+                self.assertEqual(result.active_incidents, [])
+                if isinstance(payload, dict):
+                    self.assertEqual(result.updated_at, updated)
+
+    def test_mixed_incident_collections_preserve_valid_active_records(self) -> None:
+        gemini = {"id": "g1", "service_name": "Gemini", "severity": "high"}
+        aws = {"arn": "a1", "service_name": "Amazon Bedrock", "status": 3,
+               "date": int(SAMPLE_TIME.timestamp())}
+        cases = [
+            (parse_gemini_service, service("Gemini", "gemini"), [None, gemini], "g1"),
+            (parse_gemini_service, service("Gemini", "gemini"),
+             {"incidents": [None, gemini]}, "g1"),
+            (parse_aws_service, service("AWS", "aws"), [None, aws], "a1"),
+        ]
+        for parser, config, payload, incident_id in cases:
+            with self.subTest(service=config.name, payload=payload):
+                result = parser(json.dumps(payload).encode(), config, SAMPLE_TIME)
+                self.assertEqual(result.level, "critical")
+                self.assertEqual([incident["id"] for incident in result.active_incidents], [incident_id])
+
     def test_gemini_preserves_absolute_and_missing_links(self) -> None:
         for uri in ("https://status.cloud.google.com/incidents/123", None, ""):
             with self.subTest(uri=uri):
